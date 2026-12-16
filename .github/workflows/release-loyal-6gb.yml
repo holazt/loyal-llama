@@ -1,0 +1,749 @@
+name: Build llama.cpp for LoyalAI/loyal-6gb
+
+on:
+  workflow_dispatch:
+    inputs:
+      hf_revision:
+        description: "Hugging Face branch or commit hash for LoyalAI/loyal-6gb"
+        required: false
+        default: "main"
+        type: string
+      cuda_architectures:
+        description: "Semicolon-separated list of CUDA architectures"
+        required: false
+        default: "75-real;80-real;86-real;89-real;90-real;120-real;120-virtual"
+        type: string
+      publish_release:
+        description: "Whether to automatically create a GitHub Release"
+        required: false
+        default: true
+        type: boolean
+      release_tag:
+        description: "Custom release tag (leave empty to auto-generate)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  HF_REPO: "LoyalAI/loyal-6gb"
+  CUDA_VERSION_UBUNTU: "12-8"
+  CUDA_VERSION_WIN: "12.8.1"
+  LLVM_VERSION_WIN: "22.1.8"
+
+jobs:
+  # ============================================================================
+  # 1. Fetch base commit and patch from LoyalAI/loyal-6gb to pin all build jobs
+  # ============================================================================
+  prepare:
+    name: Prepare Patch & Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      base_commit: ${{ steps.meta.outputs.base_commit }}
+      short_commit: ${{ steps.meta.outputs.short_commit }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - name: Fetch base commit and patch from Hugging Face
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          HF_REV="${{ inputs.hf_revision || 'main' }}"
+          BASE_URL="https://huggingface.co/${HF_REPO}/resolve/${HF_REV}/runtime"
+
+          mkdir -p loyal-patch
+          curl -fsSL "${BASE_URL}/llama-cpp-base-commit.txt" -o loyal-patch/llama-cpp-base-commit.txt
+          curl -fsSL "${BASE_URL}/llama-cpp-explicit-post.patch" -o loyal-patch/llama-cpp-explicit-post.patch
+
+          BASE_COMMIT="$(tr -d '[:space:]' < loyal-patch/llama-cpp-base-commit.txt)"
+          SHORT_COMMIT="${BASE_COMMIT:0:9}"
+
+          if [ -n "${{ inputs.release_tag }}" ]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="loyal-6gb-${SHORT_COMMIT}-$(date -u +%Y%m%d)"
+          fi
+
+          echo "Base commit : ${BASE_COMMIT}"
+          echo "Release tag : ${TAG}"
+          echo "base_commit=${BASE_COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "short_commit=${SHORT_COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload patch artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: loyal-patch
+          path: loyal-patch/
+          retention-days: 1
+
+  # ============================================================================
+  # 2. macOS Apple Silicon (Metal + multi-variant CPU)
+  # ============================================================================
+  macos-arm64:
+    name: macOS arm64 (Metal)
+    needs: prepare
+    runs-on: macos-15
+    steps:
+      - name: Checkout llama.cpp at base commit
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ needs.prepare.outputs.base_commit }}
+          path: llama.cpp
+
+      - name: Download patch
+        uses: actions/download-artifact@v4
+        with:
+          name: loyal-patch
+          path: loyal-patch
+
+      - name: Apply LoyalAI patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C llama.cpp apply --check ../loyal-patch/llama-cpp-explicit-post.patch
+          git -C llama.cpp apply ../loyal-patch/llama-cpp-explicit-post.patch
+          git -C llama.cpp status --short
+
+      - name: Install build tools
+        shell: bash
+        run: brew install ninja ccache
+
+      - name: Configure & Build (official release.yml flags)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S llama.cpp -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_NATIVE=OFF \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_USE_BF16=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DLLAMA_BUILD_BORINGSSL=ON \
+            -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_TOOLS=ON
+          cmake --build build --config Release -j "$(sysctl -n hw.ncpu)"
+
+      - name: Package archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_DIR="llama-${{ needs.prepare.outputs.release_tag }}-bin-macos-arm64"
+          mkdir -p "${PKG_DIR}"
+          cp -a build/bin/* "${PKG_DIR}/"
+          cp llama.cpp/LICENSE "${PKG_DIR}/"
+          tar -czf "${PKG_DIR}.tar.gz" "${PKG_DIR}"
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-macos-arm64
+          path: "llama-*-bin-macos-arm64.tar.gz"
+          retention-days: 7
+
+  # ============================================================================
+  # 3. Linux x64 Base CPU (multi-variant backends, reused by CUDA/Vulkan merges)
+  # ============================================================================
+  ubuntu-cpu:
+    name: Ubuntu x64 (CPU)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout llama.cpp at base commit
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ needs.prepare.outputs.base_commit }}
+          path: llama.cpp
+
+      - name: Download patch
+        uses: actions/download-artifact@v4
+        with:
+          name: loyal-patch
+          path: loyal-patch
+
+      - name: Apply LoyalAI patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C llama.cpp apply --check ../loyal-patch/llama-cpp-explicit-post.patch
+          git -C llama.cpp apply ../loyal-patch/llama-cpp-explicit-post.patch
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build ccache libssl-dev
+
+      - name: Configure & Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S llama.cpp -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DGGML_NATIVE=OFF \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DLLAMA_OPENSSL=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_TOOLS=ON
+          cmake --build build --config Release -j "$(nproc)"
+
+      - name: Stage & Package CPU archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ubuntu-cpu-stage
+          cp -a build/bin/* ubuntu-cpu-stage/
+          cp llama.cpp/LICENSE ubuntu-cpu-stage/
+
+          PKG_DIR="llama-${{ needs.prepare.outputs.release_tag }}-bin-ubuntu-cpu-x64"
+          cp -a ubuntu-cpu-stage "${PKG_DIR}"
+          tar -czf "${PKG_DIR}.tar.gz" "${PKG_DIR}"
+
+      - name: Upload staged base for GPU merges
+        uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-cpu-stage
+          path: ubuntu-cpu-stage/
+          retention-days: 1
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-ubuntu-cpu
+          path: "llama-*-bin-ubuntu-cpu-x64.tar.gz"
+          retention-days: 7
+
+  # ============================================================================
+  # 4. Linux x64 Vulkan (build ggml-vulkan plugin only and merge with ubuntu-cpu)
+  # ============================================================================
+  ubuntu-vulkan:
+    name: Ubuntu x64 (Vulkan)
+    needs: [prepare, ubuntu-cpu]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout llama.cpp at base commit
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ needs.prepare.outputs.base_commit }}
+          path: llama.cpp
+
+      - name: Download patch
+        uses: actions/download-artifact@v4
+        with:
+          name: loyal-patch
+          path: loyal-patch
+
+      - name: Download ubuntu-cpu stage
+        uses: actions/download-artifact@v4
+        with:
+          name: ubuntu-cpu-stage
+          path: ubuntu-cpu-stage
+
+      - name: Apply LoyalAI patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C llama.cpp apply ../loyal-patch/llama-cpp-explicit-post.patch
+
+      - name: Install Vulkan SDK (LunarG official)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build xz-utils libvulkan-dev glslc
+
+          VULKAN_VER="$(curl -fsSL https://vulkan.lunarg.com/sdk/latest/linux.txt)"
+          echo "Downloading LunarG Vulkan SDK ${VULKAN_VER}..."
+          curl -fsSL "https://sdk.lunarg.com/sdk/download/${VULKAN_VER}/linux/vulkansdk-linux-x86_64-${VULKAN_VER}.tar.xz" -o vulkansdk.tar.xz
+          mkdir -p "$HOME/vulkan_sdk"
+          tar -xf vulkansdk.tar.xz -C "$HOME/vulkan_sdk"
+          rm -f vulkansdk.tar.xz
+          SDK_DIR="$HOME/vulkan_sdk/${VULKAN_VER}/x86_64"
+          echo "VULKAN_SDK=${SDK_DIR}" >> "$GITHUB_ENV"
+          echo "${SDK_DIR}/bin" >> "$GITHUB_PATH"
+
+      - name: Build ggml-vulkan backend plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S llama.cpp -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU=OFF \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_VULKAN=ON \
+            -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF
+          cmake --build build --config Release --target ggml-vulkan -j "$(nproc)"
+
+      - name: Merge with CPU base & Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_DIR="llama-${{ needs.prepare.outputs.release_tag }}-bin-ubuntu-vulkan-x64"
+          cp -a ubuntu-cpu-stage "${PKG_DIR}"
+          cp -a build/bin/libggml-vulkan.so* "${PKG_DIR}/"
+          tar -czf "${PKG_DIR}.tar.gz" "${PKG_DIR}"
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-ubuntu-vulkan
+          path: "llama-*-bin-ubuntu-vulkan-x64.tar.gz"
+          retention-days: 7
+
+  # ============================================================================
+  # 5. Linux x64 CUDA 12.8 (build ggml-cuda plugin only + bundle runtime libs)
+  # ============================================================================
+  ubuntu-cuda:
+    name: Ubuntu x64 (CUDA 12.8)
+    needs: [prepare, ubuntu-cpu]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout llama.cpp at base commit
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ needs.prepare.outputs.base_commit }}
+          path: llama.cpp
+
+      - name: Download patch
+        uses: actions/download-artifact@v4
+        with:
+          name: loyal-patch
+          path: loyal-patch
+
+      - name: Download ubuntu-cpu stage
+        uses: actions/download-artifact@v4
+        with:
+          name: ubuntu-cpu-stage
+          path: ubuntu-cpu-stage
+
+      - name: Apply LoyalAI patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C llama.cpp apply ../loyal-patch/llama-cpp-explicit-post.patch
+
+      - name: Install minimal CUDA 12.8 Toolkit
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Install minimal CUDA 12.8 packages (nvcc, cudart, cublas) from NVIDIA's ubuntu2404 repo
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o cuda-keyring.deb
+          sudo dpkg -i cuda-keyring.deb
+          rm -f cuda-keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build \
+            cuda-nvcc-${CUDA_VERSION_UBUNTU} \
+            cuda-cudart-dev-${CUDA_VERSION_UBUNTU} \
+            cuda-nvml-dev-${CUDA_VERSION_UBUNTU} \
+            libcublas-dev-${CUDA_VERSION_UBUNTU}
+
+          CUDA_ROOT="/usr/local/cuda-12.8"
+          echo "CUDAToolkit_ROOT=${CUDA_ROOT}" >> "$GITHUB_ENV"
+          echo "${CUDA_ROOT}/bin" >> "$GITHUB_PATH"
+
+      - name: Build ggml-cuda backend plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S llama.cpp -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU=OFF \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CUDA=ON \
+            -DGGML_CUDA_F16=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ inputs.cuda_architectures }}" \
+            -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF
+          cmake --build build --config Release --target ggml-cuda -j "$(nproc)"
+
+      - name: Merge with CPU base & CUDA runtime libs
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG_DIR="llama-${{ needs.prepare.outputs.release_tag }}-bin-ubuntu-cuda-12.8-x64"
+          cp -a ubuntu-cpu-stage "${PKG_DIR}"
+          cp -a build/bin/libggml-cuda.so* "${PKG_DIR}/"
+
+          # Bundle CUDA runtime and cuBLAS shared libraries (check both cuda/lib64 and system lib dir)
+          for libpat in 'libcudart.so*' 'libcublas.so*' 'libcublasLt.so*'; do
+            find /usr/local/cuda-12.8/lib64 /usr/lib/x86_64-linux-gnu -maxdepth 1 \
+              -name "${libpat}" -exec cp -a {} "${PKG_DIR}/" \; 2>/dev/null || true
+          done
+
+          tar -czf "${PKG_DIR}.tar.gz" "${PKG_DIR}"
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-ubuntu-cuda
+          path: "llama-*-bin-ubuntu-cuda-12.8-x64.tar.gz"
+          retention-days: 7
+
+  # ============================================================================
+  # 6. Windows x64 Base CPU
+  #    Matches upstream release.yml: LLVM 22.1.8 + Ninja Multi-Config + x64-windows-llvm.cmake + GGML_OPENMP_FETCH
+  # ============================================================================
+  windows-cpu:
+    name: Windows x64 (CPU)
+    needs: prepare
+    runs-on: windows-2022
+    steps:
+      - name: Checkout llama.cpp at base commit
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ needs.prepare.outputs.base_commit }}
+          path: llama.cpp
+
+      - name: Download patch
+        uses: actions/download-artifact@v4
+        with:
+          name: loyal-patch
+          path: loyal-patch
+
+      - name: Apply LoyalAI patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C llama.cpp apply --check ../loyal-patch/llama-cpp-explicit-post.patch
+          git -C llama.cpp apply ../loyal-patch/llama-cpp-explicit-post.patch
+
+      - name: Setup MSVC dev environment (Windows SDK & CRT headers/libs)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install LLVM 22.1.8, Ninja, NASM & 7-Zip
+        shell: pwsh
+        run: |
+          choco upgrade -y llvm --version=${{ env.LLVM_VERSION_WIN }} --no-progress
+          choco install -y ninja nasm 7zip --no-progress
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\Program Files\7-Zip" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify toolchain
+        shell: pwsh
+        run: |
+          clang --version
+          Get-Command 7z
+          ninja --version
+
+      - name: Configure & Build (Ninja Multi-Config + x64-windows-llvm.cmake)
+        shell: pwsh
+        run: |
+          $toolchain = (Resolve-Path "llama.cpp/cmake/x64-windows-llvm.cmake").Path -replace '\\', '/'
+          cmake -S llama.cpp -B build -G "Ninja Multi-Config" `
+            "-DCMAKE_TOOLCHAIN_FILE=$toolchain" `
+            -DGGML_NATIVE=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=ON `
+            -DGGML_OPENMP_FETCH=ON `
+            -DLLAMA_BUILD_BORINGSSL=ON `
+            -DLLAMA_OPENSSL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_SERVER=ON `
+            -DLLAMA_BUILD_TOOLS=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage & Package CPU archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path windows-cpu-stage | Out-Null
+          Copy-Item -Path "build\bin\Release\*.exe", "build\bin\Release\*.dll" -Destination "windows-cpu-stage\" -Force
+          Copy-Item -Path "llama.cpp\LICENSE" -Destination "windows-cpu-stage\" -Force
+
+          # GGML_OPENMP_FETCH=ON automatically places libomp.dll and LICENSE-LLVM-OpenMP into build\bin\Release
+          if (Test-Path "build\bin\Release\LICENSE-LLVM-OpenMP") {
+            Copy-Item -Path "build\bin\Release\LICENSE-LLVM-OpenMP" -Destination "windows-cpu-stage\" -Force
+          }
+
+          $pkg = "llama-${{ needs.prepare.outputs.release_tag }}-bin-win-cpu-x64.zip"
+          Compress-Archive -Path "windows-cpu-stage\*" -DestinationPath $pkg -Force
+
+      - name: Upload staged base for GPU merges
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-cpu-stage
+          path: windows-cpu-stage/
+          retention-days: 1
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-windows-cpu
+          path: "llama-*-bin-win-cpu-x64.zip"
+          retention-days: 7
+
+  # ============================================================================
+  # 7. Windows x64 CUDA 12.8 (build ggml-cuda.dll with MSVC and merge with windows-cpu)
+  # ============================================================================
+  windows-cuda:
+    name: Windows x64 (CUDA 12.8)
+    needs: [prepare, windows-cpu]
+    runs-on: windows-2022
+    steps:
+      - name: Checkout llama.cpp at base commit
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ needs.prepare.outputs.base_commit }}
+          path: llama.cpp
+
+      - name: Download patch
+        uses: actions/download-artifact@v4
+        with:
+          name: loyal-patch
+          path: loyal-patch
+
+      - name: Download windows-cpu stage
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-cpu-stage
+          path: windows-cpu-stage
+
+      - name: Apply LoyalAI patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C llama.cpp apply ../loyal-patch/llama-cpp-explicit-post.patch
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.29
+        with:
+          cuda: ${{ env.CUDA_VERSION_WIN }}
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvml_dev", "visual_studio_integration"]'
+
+      - name: Build ggml-cuda backend plugin (MSVC)
+        shell: pwsh
+        run: |
+          cmake -S llama.cpp -B build -G "Visual Studio 17 2022" -A x64 `
+            -DGGML_NATIVE=OFF `
+            -DGGML_CPU=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CUDA=ON `
+            -DGGML_CUDA_F16=ON `
+            "-DCMAKE_CUDA_ARCHITECTURES=${{ inputs.cuda_architectures }}" `
+            -DLLAMA_BUILD_BORINGSSL=OFF `
+            -DLLAMA_OPENSSL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_SERVER=OFF `
+            -DLLAMA_BUILD_TOOLS=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --build build --config Release --target ggml-cuda -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Merge with CPU base & CUDA runtime DLLs
+        shell: pwsh
+        run: |
+          Copy-Item -Path "build\bin\Release\ggml-cuda.dll" -Destination "windows-cpu-stage\" -Force
+          Copy-Item -Path "$env:CUDA_PATH\bin\cudart64_*.dll" -Destination "windows-cpu-stage\" -Force
+          Copy-Item -Path "$env:CUDA_PATH\bin\cublas64_*.dll" -Destination "windows-cpu-stage\" -Force
+          Copy-Item -Path "$env:CUDA_PATH\bin\cublasLt64_*.dll" -Destination "windows-cpu-stage\" -Force
+
+          $pkg = "llama-${{ needs.prepare.outputs.release_tag }}-bin-win-cuda-12.8-x64.zip"
+          Compress-Archive -Path "windows-cpu-stage\*" -DestinationPath $pkg -Force
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-windows-cuda
+          path: "llama-*-bin-win-cuda-12.8-x64.zip"
+          retention-days: 7
+
+  # ============================================================================
+  # 8. Windows x64 Vulkan (LLVM 22.1.8 + Ninja Multi-Config + x64-windows-llvm.cmake)
+  # ============================================================================
+  windows-vulkan:
+    name: Windows x64 (Vulkan)
+    needs: [prepare, windows-cpu]
+    runs-on: windows-2022
+    steps:
+      - name: Checkout llama.cpp at base commit
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ needs.prepare.outputs.base_commit }}
+          path: llama.cpp
+
+      - name: Download patch
+        uses: actions/download-artifact@v4
+        with:
+          name: loyal-patch
+          path: loyal-patch
+
+      - name: Download windows-cpu stage
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-cpu-stage
+          path: windows-cpu-stage
+
+      - name: Apply LoyalAI patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C llama.cpp apply ../loyal-patch/llama-cpp-explicit-post.patch
+
+      - name: Setup MSVC dev environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install LLVM 22.1.8, Ninja & Vulkan SDK (LunarG official)
+        shell: pwsh
+        run: |
+          choco upgrade -y llvm --version=${{ env.LLVM_VERSION_WIN }} --no-progress
+          choco install -y ninja --no-progress
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+          $ver = (Invoke-RestMethod -Uri "https://vulkan.lunarg.com/sdk/latest/windows.txt").Trim()
+          Write-Host "Installing LunarG Vulkan SDK $ver..."
+          $installer = "$env:RUNNER_TEMP\vulkansdk-windows-X64-$ver.exe"
+          curl.exe -fsSL -o $installer "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkansdk-windows-X64-$ver.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $proc = Start-Process -FilePath $installer -ArgumentList "--root", "C:\VulkanSDK\$ver", "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
+
+          "VULKAN_SDK=C:\VulkanSDK\$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "C:\VulkanSDK\$ver\Bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify toolchain
+        shell: pwsh
+        run: |
+          clang --version
+          ninja --version
+
+      - name: Build ggml-vulkan backend plugin (Ninja Multi-Config + LLVM)
+        shell: pwsh
+        run: |
+          $toolchain = (Resolve-Path "llama.cpp/cmake/x64-windows-llvm.cmake").Path -replace '\\', '/'
+          cmake -S llama.cpp -B build -G "Ninja Multi-Config" `
+            "-DCMAKE_TOOLCHAIN_FILE=$toolchain" `
+            -DGGML_NATIVE=OFF `
+            -DGGML_CPU=OFF `
+            -DGGML_OPENMP=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_VULKAN=ON `
+            -DLLAMA_BUILD_BORINGSSL=OFF `
+            -DLLAMA_OPENSSL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_SERVER=OFF `
+            -DLLAMA_BUILD_TOOLS=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --build build --config Release --target ggml-vulkan -j $env:NUMBER_OF_PROCESSORS
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Merge with CPU base & Package
+        shell: pwsh
+        run: |
+          Copy-Item -Path "build\bin\Release\ggml-vulkan.dll" -Destination "windows-cpu-stage\" -Force
+          $pkg = "llama-${{ needs.prepare.outputs.release_tag }}-bin-win-vulkan-x64.zip"
+          Compress-Archive -Path "windows-cpu-stage\*" -DestinationPath $pkg -Force
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: asset-windows-vulkan
+          path: "llama-*-bin-win-vulkan-x64.zip"
+          retention-days: 7
+
+  # ============================================================================
+  # 9. Verify checksums and publish GitHub Release
+  # ============================================================================
+  release:
+    name: Publish Release
+    if: ${{ inputs.publish_release != false }}
+    needs:
+      - prepare
+      - macos-arm64
+      - ubuntu-cpu
+      - ubuntu-vulkan
+      - ubuntu-cuda
+      - windows-cpu
+      - windows-cuda
+      - windows-vulkan
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: asset-*
+          merge-multiple: true
+          path: dist
+
+      - name: Download patch metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: loyal-patch
+          path: dist
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum llama-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          name: "llama.cpp for LoyalAI/loyal-6gb (${{ needs.prepare.outputs.short_commit }})"
+          generate_release_notes: false
+          body: |
+            Prebuilt `llama.cpp` binaries for [LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb), aligned with the upstream `release.yml` dynamic multi-variant backend and Windows LLVM + OpenMP build architecture.
+
+            - **llama.cpp Base Commit**: `${{ needs.prepare.outputs.base_commit }}`
+            - **Patch**: `runtime/llama-cpp-explicit-post.patch` (HF rev: `${{ inputs.hf_revision || 'main' }}`)
+            - **CUDA Architectures**: `${{ inputs.cuda_architectures }}`
+
+            ### Recommended Launch Command
+            ```bash
+            ./llama-server -hf LoyalAI/loyal-6gb \
+              --host 127.0.0.1 --port 8080 \
+              --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 \
+              --presence-penalty 1.5
+            ```
+          files: |
+            dist/llama-*.tar.gz
+            dist/llama-*.zip
+            dist/SHA256SUMS.txt
+            dist/llama-cpp-explicit-post.patch
